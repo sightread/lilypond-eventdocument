@@ -170,11 +170,18 @@
      `((v . ,(ed-context-id ctx))
        (s . ,(ed-context-id (ly:context-parent ctx))))))
 
-%% `\once \override NoteHead.transparent = ##t`: a note that sounds but is not drawn. Mutopia
-%% typesetters plant one to anchor a slur on a staff whose voice has moved away.
+%% `\once \override NoteHead.transparent = ##t`: a note that sounds but is not drawn, such as one
+%% written only to anchor a slur on a staff its voice has left.
 #(define (ed-hidden-note? ctx)
    (let ((head (ly:context-grob-definition ctx 'NoteHead)))
      (and (pair? head) (eq? (assoc-get 'transparent head) #t))))
+
+%% A note hidden by `\once \override Stem.transparent = ##t` as well as its head: the whole
+%% column goes, not just the head, which is how an anchor for a slur is written. A transparent
+%% head over a printed stem is a different thing and keeps its stem, flag and beam.
+#(define (ed-hidden-stem? ctx)
+   (let ((stem (ly:context-grob-definition ctx 'Stem)))
+     (and (pair? stem) (eq? (assoc-get 'transparent stem) #t))))
 
 %% \stemUp / \stemDown / \voiceOne: a forced stem direction is a Stem.direction override.
 #(define (ed-stem-direction ctx)
@@ -184,10 +191,22 @@
            ((and (number? dir) (< dir 0)) 'down)
            (else 'null))))
 
+%% `\once \override NoteColumn.ignore-collision = ##t`: this column takes no part in the
+%% collision rule, so two voices' chords overprint where they stand.
+#(define (ed-ignore-collision? ctx)
+   (let ((column (ly:context-grob-definition ctx 'NoteColumn)))
+     (and (pair? column) (eq? (assoc-get 'ignore-collision column) #t))))
+
 %% \mergeDifferentlyHeadedOn: NoteCollision.merge-differently-headed on the staff.
 #(define (ed-merge-heads? ctx)
    (let ((collision (ly:context-grob-definition ctx 'NoteCollision)))
      (and (pair? collision) (eq? (assoc-get 'merge-differently-headed collision) #t))))
+
+%% \mergeDifferentlyDottedOn: two voices' unison prints one head even when only one of them
+%% is dotted. Its own NoteCollision property, and independent of the one above.
+#(define (ed-merge-dots? ctx)
+   (let ((collision (ly:context-grob-definition ctx 'NoteCollision)))
+     (and (pair? collision) (eq? (assoc-get 'merge-differently-dotted collision) #t))))
 
 #(define (ed-grace-slash? ctx)
    (let ((flag (ly:context-grob-definition ctx 'Flag)))
@@ -248,14 +267,26 @@
                                      ctx (if cresc 'crescendoText 'decrescendoText) #f)))
                           (if text (ed-value text) 'null))))))
 
+#(set-object-property! 'ed-tuplet-id 'music-type? integer?)
+#(set-object-property! 'ed-tuplet-id 'music-doc "The event document's number for this tuplet.")
+#(define ed-tuplet-count 0)
+
+%% Every note gets a number stamped on its event. The accidental records the Staff writes later
+%% (ed-accidental) carry that number, so the converter can match each accidental to its note.
+#(set-object-property! 'ed-note-id 'music-type? integer?)
+#(set-object-property! 'ed-note-id 'music-doc "The event document's number for this note.")
+#(define ed-note-count 0)
+
 #(define (ed-note engraver event)
    (ed-guard 'note (lambda () (ed-note-body engraver event))))
 #(define (ed-note-body engraver event)
    (let* ((ctx (ly:translator-context engraver))
           (moment (ly:context-current-moment ctx))
           (grace (not (zero? (ly:moment-grace moment)))))
+     (set! ed-note-count (+ ed-note-count 1))
+     (ly:event-set-property! event 'ed-note-id ed-note-count)
      (ed-push! ctx
-               (append `((k . note))
+               (append `((k . note) (nid . ,ed-note-count))
                        (ed-voice-fields engraver)
                        `((d . ,(ed-duration (ly:event-property event 'duration)))
                          (a . ,(list->vector
@@ -263,10 +294,17 @@
                                      (ly:event-property event 'articulations '()))))
                          (slash . ,(and grace (ed-grace-slash? ctx)))
                          (hidden . ,(ed-hidden-note? ctx))
+                         (stemhidden . ,(ed-hidden-stem? ctx))
                          (style . ,(ed-note-style ctx event))
                          (parenthesized . ,(eq? (ed-tweak event 'parenthesized) #t))
                          (stem . ,(ed-stem-direction ctx))
-                         (merge . ,(ed-merge-heads? ctx)))
+                         (merge . ,(ed-merge-heads? ctx))
+                         (mergedots . ,(ed-merge-dots? ctx))
+                         ;; \shiftOn, \voiceThree...: NoteColumn.horizontal-shift, the
+                         ;; column's rank among same-stemmed voices in a collision.
+                         (hshift . ,(ed-grob-property ctx 'NoteColumn 'horizontal-shift))
+                         ;; NoteColumn.ignore-collision: the two voices overprint unshifted.
+                         (ignorecollision . ,(ed-ignore-collision? ctx)))
                        (ed-event-alist event)))))
 
 #(define (ed-rest kind engraver event)
@@ -284,10 +322,14 @@
    (ed-guard (car (ly:event-property event 'class))
              (lambda () (ed-voice-event-body engraver event))))
 %% A slur's side is settled at page layout, which we never reach; but \slurUp and friends set
-%% the grob's direction property in the context, and that we can read.
+%% the grob's direction property in the context, and that we can read. \tieUp does the same
+%% for ties, and \dynamicUp for dynamics (DynamicText and its line spanner).
 #(define (ed-forced-direction ctx class)
    (let* ((grob (cond ((eq? class 'slur-event) 'Slur)
                       ((eq? class 'phrasing-slur-event) 'PhrasingSlur)
+                      ((eq? class 'tie-event) 'Tie)
+                      ((eq? class 'repeat-tie-event) 'RepeatTie)
+                      ((eq? class 'absolute-dynamic-event) 'DynamicText)
                       (else #f)))
           (def (and grob (ly:context-grob-definition ctx grob)))
           (dir (and (pair? def) (assoc-get 'direction def))))
@@ -301,6 +343,23 @@
           (left (and (pair? bounds) (assoc-get 'left bounds)))
           (text (and (pair? left) (assoc-get 'text left))))
      (if text (ed-markup->string text) "")))
+
+%% Whether a dynamic prints nothing. A source hides one to keep its playback level off the page:
+%% its own \tweak stencil ##f or transparent ##t, or the same set on DynamicText in the context
+%% by \omit, \hide or an \override.
+#(define (ed-dynamic-hidden ctx event)
+   (let* ((names? (lambda (key name) (or (eq? key name) (and (pair? key) (eq? (cdr key) name)))))
+          (tweaked? (lambda (name value)
+                      (any (lambda (tweak)
+                             (and (pair? tweak) (names? (car tweak) name) (equal? (cdr tweak) value)))
+                           (ly:event-property event 'tweaks '()))))
+          (def (ly:context-grob-definition ctx 'DynamicText))
+          (stencil (and (pair? def) (assoc 'stencil def)))
+          (transparent (and (pair? def) (assoc 'transparent def))))
+     (or (tweaked? 'stencil #f)
+         (tweaked? 'transparent #t)
+         (and (pair? stencil) (not (cdr stencil)))
+         (and (pair? transparent) (eq? (cdr transparent) #t)))))
 
 #(define (ed-voice-event-body engraver event)
    (let ((ctx (ly:translator-context engraver))
@@ -323,8 +382,23 @@
                              ((memq class '(sustain-event sostenuto-event))
                               `((pedal-style . ,(ed-value (ly:context-property
                                                            ctx 'pedalSustainStyle 'null)))))
+                             ;; Whether the number printed is read off the TupletNumber grob
+                             ;; once translation is over (the tupletnumber records below):
+                             ;; \hideTupletNumber inside the `\times` block reaches the grob,
+                             ;; not the span event.
+                             ((eq? class 'tuplet-span-event)
+                              (if (eqv? (ly:event-property event 'span-direction) -1)
+                                  (begin
+                                    (set! ed-tuplet-count (+ ed-tuplet-count 1))
+                                    (ly:event-set-property! event 'ed-tuplet-id ed-tuplet-count)
+                                    `((tid . ,ed-tuplet-count)))
+                                  '()))
                              ((eq? class 'beam-event)
                               `((grow-direction . ,(ed-grob-property ctx 'Beam 'grow-direction))))
+                             ;; Only when hidden: the encoder drops a #f field, so a flag
+                             ;; that is usually false has to be the one that is written.
+                             ((eq? class 'absolute-dynamic-event)
+                              (if (ed-dynamic-hidden ctx event) '((hidden . #t)) '()))
                              (else '()))
                        (ed-forced-direction ctx class)))))
 
@@ -341,6 +415,99 @@
              (append `((k . staff) (c . ,(car (ly:event-property event 'class)))
                        (s . ,(ed-context-id (ly:translator-context engraver))))
                      (ed-event-alist event))))
+
+%% What LilyPond actually beamed. A source's beaming is a decision -- the automatic rule under
+%% the meter and beatStructure in force, an explicit `[ ]`, a grace run's own beam -- and none of
+%% it survives as an event: a beam-event only says where a manual beam opened. So the finished
+%% Beam grob is read instead. The end-acknowledger only remembers it: at that point the beam has
+%% neither its last stem nor its beaming, both of which Beam_engraver settles in the same
+%% timestep's stop_translation_timestep. The remembered beams are read once translation is over
+%% (ed-flush-beams!), when every stem carries the (left . right) beam counts drawn at it.
+#(define ed-pending-beams '())
+
+#(define (ed-stem-note-id stem)
+   (let loop ((cause (ly:grob-property stem 'cause)) (depth 0))
+     (cond ((> depth 8) 'null)
+           ((ly:grob? cause) (loop (ly:grob-property cause 'cause) (+ depth 1)))
+           ((and (ly:stream-event? cause) (ly:event-property cause 'ed-note-id #f))
+            (ly:event-property cause 'ed-note-id))
+           (else 'null))))
+
+%% Stem.beaming is (left . right), each side a list of the beam positions drawn there, or #f
+%% for an end of the beam that has none.
+#(define (ed-beam-side v) (if (list? v) (list->vector v) (vector)))
+#(define (ed-stem-beaming stem)
+   (let ((beaming (ly:grob-property stem 'beaming)))
+     (if (pair? beaming)
+         (vector (ed-beam-side (car beaming)) (ed-beam-side (cdr beaming)))
+         (vector (vector) (vector)))))
+
+#(define (ed-beam-stems beam)
+   (let ((array (ly:grob-object beam 'stems #f)))
+     (if (ly:grob-array? array) (ly:grob-array->list array) '())))
+
+#(define (ed-flush-beams!)
+   (for-each
+    (lambda (entry)
+      (ed-guard 'beam
+        (lambda ()
+          (let* ((beam (car entry))
+                 (fields (cdr entry))
+                 (stems (filter-map
+                         (lambda (stem)
+                           (let ((nid (ed-stem-note-id stem)))
+                             (and (integer? nid) (vector nid (ed-stem-beaming stem)))))
+                         (ed-beam-stems beam))))
+            (when (pair? stems)
+              (set! ed-events
+                    (cons (append fields `((stems . ,(list->vector stems)))) ed-events)))))))
+    (reverse ed-pending-beams))
+   (set! ed-pending-beams '()))
+
+%% Whether LilyPond printed a tuplet's number, read off the TupletNumber grob rather than the
+%% context: `\hideTupletNumber` written inside a `\times` block reaches the grob but not the
+%% span event.
+#(define ed-pending-tuplets '())
+
+#(define (ed-tuplet-id-of bracket)
+   (let ((cause (ly:grob-property bracket 'cause)))
+     (and (ly:stream-event? cause) (ly:event-property cause 'ed-tuplet-id #f))))
+
+#(define (ed-flush-tuplets!)
+   (for-each
+    (lambda (entry)
+      (ed-guard 'tupletnumber
+        (lambda ()
+          (let* ((bracket (car entry))
+                 (fields (cdr entry))
+                 (tid (ed-tuplet-id-of bracket))
+                 (number (ly:grob-object bracket 'tuplet-number #f)))
+            (when (and (integer? tid) (ly:grob? number))
+              (let ((visible (and (ly:grob-property number 'stencil)
+                                  (not (eq? (ly:grob-property number 'transparent) #t)))))
+                (when (not visible)
+                  (set! ed-events
+                        (cons (append fields `((tid . ,tid) (hidden . #t))) ed-events)))))))))
+    (reverse ed-pending-tuplets))
+   (set! ed-pending-tuplets '()))
+
+#(define (ed-remember-tuplet! ctx bracket)
+   (let ((moment (ly:context-current-moment ctx)))
+     (set! ed-pending-tuplets
+           (cons (cons bracket `((m . ,(ly:moment-main moment))
+                                 (g . ,(ly:moment-grace moment))
+                                 (k . tupletnumber)))
+                 ed-pending-tuplets))))
+
+#(define (ed-remember-beam! ctx beam)
+   (let ((moment (ly:context-current-moment ctx)))
+     (set! ed-pending-beams
+           (cons (cons beam `((m . ,(ly:moment-main moment))
+                              (g . ,(ly:moment-grace moment))
+                              (k . beam)
+                              (v . ,(ed-context-id ctx))
+                              (s . ,(ed-context-id (ly:context-parent ctx)))))
+                 ed-pending-beams))))
 
 #(define ed-voice-engraver
    (make-engraver
@@ -380,7 +547,15 @@
      (measure-spanner-event . ed-voice-event)
      (note-grouping-event . ed-voice-event)
      (bend-after-event . ed-voice-event)
-     (beam-event . ed-voice-event))))
+     (beam-event . ed-voice-event))
+    (acknowledgers
+     ((tuplet-bracket-interface engraver grob source-engraver)
+      (ed-guard 'tuplet-ack
+        (lambda () (ed-remember-tuplet! (ly:translator-context engraver) grob)))))
+    (end-acknowledgers
+     ((beam-interface engraver grob source-engraver)
+      (ed-guard 'beam-ack
+        (lambda () (ed-remember-beam! (ly:translator-context engraver) grob)))))))
 
 %% Lyrics live in their own context, tied to a Voice by associatedVoiceContext: each
 %% syllable is logged with that voice's id, the verse being the Lyrics context itself.
@@ -403,6 +578,20 @@
      (hyphen-event . ed-lyric-event)
      (extender-event . ed-lyric-event))))
 
+%% Which accidentals print is the Staff's Accidental_engraver's decision, under the accidental
+%% style in force (a courtesy natural in the next bar, a sharp restated in the other staff of
+%% a piano...). Each Accidental grob it makes is logged against the note it belongs to: the
+%% grob's cause is the note head, whose cause is the note event.
+#(define (ed-accidental ctx grob)
+   (let loop ((cause (ly:grob-property grob 'cause)))
+     (cond ((ly:grob? cause) (loop (ly:grob-property cause 'cause)))
+           ((and (ly:stream-event? cause) (ly:event-property cause 'ed-note-id #f))
+            (ed-push! ctx `((k . accidental) (s . ,(ed-context-id ctx))
+                            (nid . ,(ly:event-property cause 'ed-note-id))
+                            (alter . ,(exact->inexact (ly:grob-property grob 'alteration 0)))
+                            (paren . ,(eq? (ly:grob-property grob 'parenthesized) #t)))))
+           (else #f))))
+
 %% Clef and ottava are context properties, not events: sample them each timestep and log
 %% changes. Key signatures do arrive as events, at the Staff.
 #(define (ed-staff-engraver ctx)
@@ -410,6 +599,9 @@
      (make-engraver
       (listeners
        (key-change-event . ed-staff-event))
+      (acknowledgers
+       ((accidental-interface engraver grob source-engraver)
+        (ed-guard 'accidental (lambda () (ed-accidental ctx grob)))))
       ((stop-translation-timestep engraver)
        (ed-guard 'staff-step
          (lambda ()
@@ -502,6 +694,8 @@
 #(define (ed-write-json!)
    (let* ((name (string-append (ly:parser-output-name) ".events.json"))
           (port (open-output-file name)))
+     (ed-flush-beams!)
+     (ed-flush-tuplets!)
      (ed-json `((version . 1)
                 (source . ,(basename (ly:parser-lookup 'input-file-name)))
                 (lilypond . ,(lilypond-version))
@@ -579,6 +773,10 @@
   \context { \Voice \consists #ed-voice-engraver }
   \context { \CueVoice \consists #ed-voice-engraver }
   \context { \DrumVoice \consists #ed-voice-engraver }
+  % A \new Dynamics context holds a piano score's dynamics and their hairpins on their own
+  % line between the staves. It is a Voice-like context, so it takes the same engraver;
+  % without it, no dynamic written there would be recorded.
+  \context { \Dynamics \consists #ed-voice-engraver }
   \context { \Staff \consists #ed-staff-engraver }
   \context { \Lyrics \consists #ed-lyric-engraver }
   \context { \DrumStaff \consists #ed-staff-engraver }

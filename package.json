@@ -1,6 +1,6 @@
 {
   "name": "@sightread/lilypond-eventdocument",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "type": "module",
   "description": "Read a LilyPond score as a typed event document",
   "author": "Jake Fried",

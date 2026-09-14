@@ -84,6 +84,7 @@ interface VoiceLocation {
 
 export interface NoteEvent extends VoiceLocation {
   readonly kind: 'note'
+  readonly noteId?: number
   /** null for the placeholders LilyPond's part combiner emits. */
   readonly duration: Duration | null
   readonly pitch?: Pitch
@@ -94,11 +95,15 @@ export interface NoteEvent extends VoiceLocation {
   readonly attachments: readonly Attachment[]
   readonly slash: boolean
   readonly hidden: boolean
+  readonly stemHidden: boolean
   readonly parenthesized: boolean
   /** NoteHead.style in force: cross, diamond, harmonic, slash, a shape-note name... */
   readonly noteheadStyle?: string
   readonly stem?: 'up' | 'down'
   readonly mergeDifferentlyHeaded: boolean
+  readonly mergeDifferentlyDotted: boolean
+  readonly horizontalShift?: number
+  readonly ignoreCollision: boolean
 }
 
 export interface RestEvent extends VoiceLocation {
@@ -117,8 +122,10 @@ interface Placed {
 }
 
 export type VoiceEventBody =
-  | { readonly class: 'tie-event' }
-  | { readonly class: 'repeat-tie-event' }
+  | ({
+      readonly class: 'tie-event' | 'repeat-tie-event'
+      readonly grobDirection?: Direction
+    } & Placed)
   | { readonly class: 'laissez-vibrer-event' }
   | { readonly class: 'harmonic-event' }
   | { readonly class: 'glissando-event' }
@@ -137,7 +144,12 @@ export type VoiceEventBody =
       readonly class: 'text-script-event' | 'multi-measure-text-event'
       readonly text: string
     } & Placed)
-  | ({ readonly class: 'absolute-dynamic-event'; readonly text: string } & Placed)
+  | ({
+      readonly class: 'absolute-dynamic-event'
+      readonly text: string
+      readonly grobDirection?: Direction
+      readonly hidden?: boolean
+    } & Placed)
   | ({
       readonly class: 'crescendo-event' | 'decrescendo-event'
       readonly spanType?: string
@@ -152,6 +164,7 @@ export type VoiceEventBody =
   | ({ readonly class: 'una-corda-event' } & Span)
   | ({
       readonly class: 'tuplet-span-event'
+      readonly tupletId?: number
       readonly numerator?: number
       readonly denominator?: number
     } & Span)
@@ -247,6 +260,35 @@ export type ScoreEventBody =
 
 export type ScoreEvent = { readonly kind: 'score'; readonly moment: Moment } & ScoreEventBody
 
+export interface BeamStem {
+  readonly noteId: number
+  readonly left: readonly number[]
+  readonly right: readonly number[]
+}
+
+export interface BeamGrobEvent {
+  readonly kind: 'beam'
+  readonly moment: Moment
+  readonly voice: ContextId
+  readonly staff: ContextId
+  readonly stems: readonly BeamStem[]
+}
+
+export interface TupletNumberEvent {
+  readonly kind: 'tupletNumber'
+  readonly moment: Moment
+  readonly tupletId: number
+}
+
+export interface AccidentalEvent {
+  readonly kind: 'accidental'
+  readonly moment: Moment
+  readonly staff: ContextId
+  readonly noteId: number
+  readonly alteration: number
+  readonly cautionary: boolean
+}
+
 export interface KeyChangeEvent {
   readonly kind: 'staff'
   readonly class: 'key-change-event'
@@ -321,7 +363,10 @@ export interface LyricEvent {
 
 export type Event =
   | NoteEvent
+  | BeamGrobEvent
+  | TupletNumberEvent
   | RestEvent
+  | AccidentalEvent
   | VoiceEvent
   | ScoreEvent
   | KeyChangeEvent

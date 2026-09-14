@@ -5,6 +5,7 @@ import {
   EVENT_DOCUMENT_VERSION,
   HEADER_FIELDS,
   type Attachment,
+  type BeamStem,
   type Context,
   type Direction,
   type Duration,
@@ -221,6 +222,13 @@ function voiceEventBody(fields: Fields, cls: string): VoiceEventBody | undefined
   switch (cls) {
     case 'tie-event':
     case 'repeat-tie-event':
+      return {
+        class: cls,
+        ...(fields.has('grob-direction')
+          ? { grobDirection: fields.optionalDirection('grob-direction') }
+          : {}),
+        ...placement(fields),
+      }
     case 'laissez-vibrer-event':
     case 'harmonic-event':
     case 'glissando-event':
@@ -242,8 +250,17 @@ function voiceEventBody(fields: Fields, cls: string): VoiceEventBody | undefined
       }
     case 'text-script-event':
     case 'multi-measure-text-event':
-    case 'absolute-dynamic-event':
       return { class: cls, text: fields.string('text'), ...placement(fields) }
+    case 'absolute-dynamic-event':
+      return {
+        class: cls,
+        text: fields.string('text'),
+        ...(fields.has('grob-direction')
+          ? { grobDirection: fields.optionalDirection('grob-direction') }
+          : {}),
+        ...(fields.boolean('hidden', false) ? { hidden: true } : {}),
+        ...placement(fields),
+      }
     case 'crescendo-event':
     case 'decrescendo-event':
       return {
@@ -270,6 +287,7 @@ function voiceEventBody(fields: Fields, cls: string): VoiceEventBody | undefined
       return {
         class: cls,
         spanDirection: fields.spanDirection(),
+        ...(fields.has('tid') ? { tupletId: fields.integer('tid') } : {}),
         ...(fields.has('numerator') ? { numerator: fields.integer('numerator') } : {}),
         ...(fields.has('denominator') ? { denominator: fields.integer('denominator') } : {}),
       }
@@ -432,6 +450,26 @@ function scoreEventBody(fields: Fields, cls: string): ScoreEventBody {
   throw new DecodeError(`${fields.path}.c`, `unknown score event class ${cls}`)
 }
 
+/** Each stem is `[noteId, [left, right]]`: the note it belongs to, and the beam positions
+ *  drawn on each of its sides. */
+function beamStems(fields: Fields): BeamStem[] {
+  const value = fields.raw('stems')
+  if (!Array.isArray(value)) throw new DecodeError(`${fields.path}.stems`, 'expected a list')
+  return value.map((entry, index) => {
+    const at = `${fields.path}.stems[${index}]`
+    const sides = Array.isArray(entry) ? entry[1] : undefined
+    if (
+      !Array.isArray(entry) ||
+      !Number.isInteger(entry[0]) ||
+      !Array.isArray(sides) ||
+      sides.length !== 2 ||
+      !sides.every((side) => Array.isArray(side) && side.every(Number.isInteger))
+    )
+      throw new DecodeError(at, 'expected [noteId, [left, right]]')
+    return { noteId: entry[0] as number, left: sides[0] as number[], right: sides[1] as number[] }
+  })
+}
+
 function event(fields: Fields): Event {
   const kind = fields.string('k')
   switch (kind) {
@@ -441,6 +479,7 @@ function event(fields: Fields): Event {
         throw new DecodeError(`${fields.path}.stem`, `expected up or down`)
       return {
         kind,
+        ...(fields.has('nid') ? { noteId: fields.integer('nid') } : {}),
         moment: moment(fields),
         voice: fields.integer('v'),
         staff: fields.integer('s'),
@@ -454,10 +493,14 @@ function event(fields: Fields): Event {
         attachments: attachments(fields),
         slash: fields.boolean('slash', false),
         hidden: fields.boolean('hidden', false),
+        stemHidden: fields.boolean('stemhidden', false),
         parenthesized: fields.boolean('parenthesized', false),
         ...(fields.has('style') ? { noteheadStyle: fields.string('style') } : {}),
         ...(stem ? { stem } : {}),
         mergeDifferentlyHeaded: fields.boolean('merge', false),
+        mergeDifferentlyDotted: fields.boolean('mergedots', false),
+        ...(fields.has('hshift') ? { horizontalShift: fields.integer('hshift') } : {}),
+        ignoreCollision: fields.boolean('ignorecollision', false),
       }
     }
     case 'rest':
@@ -470,6 +513,16 @@ function event(fields: Fields): Event {
         staff: fields.integer('s'),
         duration: fields.duration('d'),
         ...(fields.has('pitch') ? { pitch: fields.pitch('pitch') } : {}),
+      }
+    case 'tupletnumber':
+      return { kind: 'tupletNumber', moment: moment(fields), tupletId: fields.integer('tid') }
+    case 'beam':
+      return {
+        kind,
+        moment: moment(fields),
+        voice: fields.integer('v'),
+        staff: fields.integer('s'),
+        stems: beamStems(fields),
       }
     case 'ev': {
       const cls = fields.string('c')
@@ -531,6 +584,15 @@ function event(fields: Fields): Event {
         moment: moment(fields),
         staff: fields.integer('s'),
         offset: fields.has('offset') ? fields.number('offset') : 0,
+      }
+    case 'accidental':
+      return {
+        kind,
+        moment: moment(fields),
+        staff: fields.integer('s'),
+        noteId: fields.integer('nid'),
+        alteration: fields.number('alter'),
+        cautionary: fields.boolean('paren', false),
       }
     case 'timestyle':
       return {
