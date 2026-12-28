@@ -673,7 +673,7 @@
                  (set! last-tempo tempo)
                  (ed-push! ctx `((k . tempo) (wholes-per-minute . ,(ed-value tempo))))))))))
       ((finalize engraver)
-       (ed-guard 'write-json ed-write-json!)))))
+       (ed-guard 'finish-score ed-finish-score!)))))
 
 %%% ---------------------------------------------------------------- output
 
@@ -691,20 +691,30 @@
           (and value (not (null? value)) (cons key (ed-value value)))))
       keys)))
 
+%% Finished scores, newest first.
+#(define ed-scores '())
+
+#(define (ed-finish-score!)
+   (ed-flush-beams!)
+   (ed-flush-tuplets!)
+   (set! ed-scores
+         (cons `((header . ,ed-header)
+                 (contexts . ,(list->vector (reverse ed-contexts)))
+                 (events . ,(list->vector (reverse ed-events))))
+               ed-scores))
+   (set! ed-contexts '())
+   (set! ed-events '()))
+
 #(define (ed-write-json!)
    (let* ((name (string-append (ly:parser-output-name) ".events.json"))
           (port (open-output-file name)))
-     (ed-flush-beams!)
-     (ed-flush-tuplets!)
-     (ed-json `((version . 1)
+     (ed-json `((version . 2)
                 (source . ,(basename (ly:parser-lookup 'input-file-name)))
                 (lilypond . ,(lilypond-version))
-                (header . ,ed-header)
-                (contexts . ,(list->vector (reverse ed-contexts)))
-                (events . ,(list->vector (reverse ed-events))))
+                (scores . ,(list->vector (reverse ed-scores))))
               port)
      (close-port port)
-     (ly:progress "lilypond-event-document: wrote ~a (~a events)\n" name (length ed-events))))
+     (ly:progress "lilypond-event-document: wrote ~a (~a scores)\n" name (length ed-scores))))
 
 %%% ---------------------------------------------------------------- score interception
 
@@ -719,31 +729,43 @@
 
 %% ly:book-scores and ly:book-book-parts hand back their lists newest first (LilyPond's own
 %% book handler reverses them before processing), so both are reversed here to read the file
-%% in its written order: a sonatina's first movement, not its last.
+%% in its written order: a sonatina's first movement, not its last. Scores that follow the last
+%% \bookpart are the book's own.
 #(define (ed-scores-of-book book)
-   (append (reverse (filter ly:score? (ly:book-scores book)))
-           (append-map ed-scores-of-book (reverse (ly:book-book-parts book)))))
+   (append (append-map ed-scores-of-book (reverse (ly:book-book-parts book)))
+           (reverse (filter ly:score? (ly:book-scores book)))))
 
-%% A file can hand us several books (each explicit \book, then whatever was left at top
-%% level); the first one with a score that has notes is the piece, the rest are ignored.
-#(define ed-done #f)
+%% A score whose only output is \midi is a playback copy of music another score prints.
+#(define (ed-midi-only? score)
+   (let ((defs (ly:score-output-defs score)))
+     (and (pair? defs)
+          (every (lambda (def) (eq? (ly:output-def-lookup def 'output-def-kind) 'midi)) defs))))
 
+%% The scores and book parts at top level so far. LilyPond holds these until the end of the file,
+%% so taking them when a \book arrives keeps the written order.
+#(define (ed-take-toplevel-scores!)
+   (let ((scores (append (append-map ed-scores-of-book (reverse toplevel-bookparts))
+                         (reverse (filter ly:score? toplevel-scores)))))
+     (set! toplevel-bookparts '())
+     (set! toplevel-scores '())
+     scores))
+
+%% A file can hand us several books: each explicit \book, then whatever was left at top level.
+%% A MIDI-only score is imported only when nothing else has been.
 #(define (ed-book-handler book)
-   (let* ((scores (ed-scores-of-book book))
-          (score (find (lambda (s) (ed-music-has-notes? (ly:score-music s))) scores)))
+   (let* ((scores (filter (lambda (s) (ed-music-has-notes? (ly:score-music s)))
+                          (append (ed-take-toplevel-scores!) (ed-scores-of-book book))))
+          (printed (remove ed-midi-only? scores)))
      (cond
-      (ed-done (ly:progress "lilypond-event-document: ignoring a later book\n"))
-      ((not score) (ly:progress "lilypond-event-document: no score with notes in this book\n"))
-      (else (set! ed-done #t) (ed-import-score score scores)))))
+      ((pair? printed) (for-each ed-import-score printed))
+      ((and (pair? scores) (null? ed-scores)) (ed-import-score (first scores))))
+     (when (pair? ed-scores) (ed-write-json!))))
 
-#(define (ed-import-score score scores)
-   (begin
-     (ly:progress "lilypond-event-document: ~a score(s) in file, importing the first with notes\n"
-                  (length scores))
-     (set! ed-header (ed-header-alist (ly:score-header score)
-                                      (ly:parser-lookup '$defaultheader)))
-     ;; Translation only: the engravers above see every event, and no page is ever laid out.
-     (ly:run-translator (ly:score-music score) (ed-layout-def score))))
+#(define (ed-import-score score)
+   (set! ed-header (ed-header-alist (ly:score-header score)
+                                    (ly:parser-lookup '$defaultheader)))
+   ;; Translation only: the engravers above see every event, and no page is ever laid out.
+   (ly:run-translator (ly:score-music score) (ed-layout-def score)))
 
 %% The score's \layout block when it has one (it was cloned from $defaultlayout after this
 %% file added its engravers, so they are in it), else $defaultlayout. A layout block inside

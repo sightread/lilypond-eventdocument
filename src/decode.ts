@@ -16,6 +16,7 @@ import {
   type Moment,
   type Pitch,
   type Rational,
+  type ScoreBlock,
   type ScoreEventBody,
   type SpanDirection,
   type TimeSignature,
@@ -647,6 +648,14 @@ function header(fields: Fields): Header {
   return result
 }
 
+function scoreBlock(fields: Fields): ScoreBlock {
+  return {
+    header: header(fields.object('header')),
+    contexts: fields.list('contexts').map(context),
+    events: fields.list('events').map(event),
+  }
+}
+
 export function decodeEventDocument(json: string): EventDocument {
   let parsed: unknown
   try {
@@ -663,8 +672,6 @@ export function decodeEventDocument(json: string): EventDocument {
     version,
     source: root.string('source'),
     lilypondVersion: root.string('lilypond'),
-    header: header(root.object('header')),
-    contexts: root.list('contexts').map(context),
-    events: root.list('events').map(event),
+    scores: root.list('scores').map(scoreBlock),
   }
 }

@@ -1,9 +1,9 @@
 /**
- * A LilyPond score after parsing and expansion.
+ * A LilyPond file's scores after parsing and expansion.
  */
 
 /** Bumped when event-document.ily changes what it writes. */
-export const EVENT_DOCUMENT_VERSION = 1
+export const EVENT_DOCUMENT_VERSION = 2
 
 export interface Rational {
   readonly numerator: number
@@ -378,11 +378,16 @@ export type Event =
   | StaffMetaEvent
   | LyricEvent
 
+/** One printed `\score`. */
+export interface ScoreBlock {
+  readonly header: Header
+  readonly contexts: readonly Context[]
+  readonly events: readonly Event[]
+}
+
 export interface EventDocument {
   readonly version: typeof EVENT_DOCUMENT_VERSION
   readonly source: string
   readonly lilypondVersion: string
-  readonly header: Header
-  readonly contexts: readonly Context[]
-  readonly events: readonly Event[]
+  readonly scores: readonly ScoreBlock[]
 }
